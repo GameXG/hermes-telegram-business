@@ -1,6 +1,37 @@
+# Python caches and local environments
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# Plugin runtime state (customer messages, drafts, risk/session records)
 state.db*
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+
+# Secrets and personal credentials
 .env
 .env.*
+auth.json
+credentials*
+token*.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs and local OS/editor files
+*.log
+.DS_Store
+
+# Coverage output
+.coverage
+htmlcov/
