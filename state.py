@@ -16,6 +16,10 @@ Hermes' core ``state.db`` schema:
   business_chat_controls — durable per-chat screening and enforcement state.
   business_risk_events — screening and owner-action audit trail subject to
     the configured retention window.
+
+  business_auto_sessions — one row per explicitly started, time-limited
+    auto-reply window. The row bounds the window and counts sends only for
+    the abuse ceiling; conversation context itself stays in memory.
 """
 
 from __future__ import annotations
@@ -28,11 +32,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS business_owner_languages (
+    owner_user_id TEXT PRIMARY KEY,
+    language_code TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS business_connections (
     connection_id TEXT PRIMARY KEY,
     owner_user_id TEXT NOT NULL,
     owner_chat_id TEXT NOT NULL,
     can_reply INTEGER NOT NULL DEFAULT 0,
+    can_delete_all_messages INTEGER NOT NULL DEFAULT 0,
     is_enabled INTEGER NOT NULL DEFAULT 1,
     auto_draft INTEGER NOT NULL DEFAULT 1,
     paused_chats TEXT NOT NULL DEFAULT '[]',
@@ -51,6 +60,10 @@ CREATE TABLE IF NOT EXISTS business_drafts (
     customer_msg_id TEXT,
     customer_text TEXT NOT NULL,
     draft_text TEXT NOT NULL,
+    owner_draft_text TEXT,
+    customer_language_code TEXT,
+    owner_language_code TEXT,
+    customer_is_premium INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
     owner_message_id TEXT,
     final_sent_text TEXT,
@@ -99,6 +112,26 @@ CREATE TABLE IF NOT EXISTS business_risk_events (
 
 CREATE INDEX IF NOT EXISTS idx_biz_risk_conn_chat
     ON business_risk_events(connection_id, customer_chat_id, created_at);
+
+CREATE TABLE IF NOT EXISTS business_auto_sessions (
+    session_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    connection_id TEXT NOT NULL,
+    customer_chat_id TEXT NOT NULL,
+    owner_user_id TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    ended_at REAL,
+    end_reason TEXT,
+    reply_count INTEGER NOT NULL DEFAULT 0,
+    last_reply_at REAL,
+    source TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_biz_auto_active
+    ON business_auto_sessions(connection_id, customer_chat_id, ended_at);
+
+CREATE INDEX IF NOT EXISTS idx_biz_auto_expiry
+    ON business_auto_sessions(ended_at, expires_at);
 """
 
 
@@ -122,6 +155,21 @@ class BusinessStateDB:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(business_connections)")}
+            if "can_delete_all_messages" not in columns:
+                self._conn.execute("ALTER TABLE business_connections ADD COLUMN can_delete_all_messages INTEGER NOT NULL DEFAULT 0")
+            draft_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(business_drafts)")}
+            for name, definition in (
+                ("owner_draft_text", "TEXT"),
+                ("customer_language_code", "TEXT"),
+                ("owner_language_code", "TEXT"),
+                ("customer_is_premium", "INTEGER NOT NULL DEFAULT 0"),
+                ("auto_session_id", "INTEGER"),
+            ):
+                if name not in draft_columns:
+                    self._conn.execute(
+                        f"ALTER TABLE business_drafts ADD COLUMN {name} {definition}"
+                    )
             self._conn.commit()
 
     def close(self) -> None:
@@ -143,6 +191,7 @@ class BusinessStateDB:
         owner_chat_id: str,
         can_reply: bool,
         is_enabled: bool,
+        can_delete_all_messages: bool = False,
     ) -> None:
         """Insert or update a connection row.
 
@@ -156,21 +205,39 @@ class BusinessStateDB:
                 INSERT INTO business_connections (
                     connection_id, owner_user_id, owner_chat_id,
                     can_reply, is_enabled, auto_draft, paused_chats,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 1, '[]', ?, ?)
+                    created_at, updated_at, can_delete_all_messages
+                ) VALUES (?, ?, ?, ?, ?, 1, '[]', ?, ?, ?)
                 ON CONFLICT(connection_id) DO UPDATE SET
                     owner_user_id = excluded.owner_user_id,
                     owner_chat_id = excluded.owner_chat_id,
                     can_reply = excluded.can_reply,
                     is_enabled = excluded.is_enabled,
+                    can_delete_all_messages = excluded.can_delete_all_messages,
                     updated_at = excluded.updated_at
                 """,
                 (
                     str(connection_id), str(owner_user_id), str(owner_chat_id),
                     1 if can_reply else 0, 1 if is_enabled else 0, now, now,
+                    int(can_delete_all_messages),
                 ),
             )
             self._conn.commit()
+
+    def owner_language(self, owner_user_id: str, language_code: Optional[str] = None) -> str:
+        """Remember Telegram's latest supplied language; absent fields preserve it."""
+        with self._lock:
+            if isinstance(language_code, str) and language_code:
+                self._conn.execute(
+                    "INSERT INTO business_owner_languages VALUES (?, ?) "
+                    "ON CONFLICT(owner_user_id) DO UPDATE SET language_code = excluded.language_code",
+                    (str(owner_user_id), language_code),
+                )
+                self._conn.commit()
+            row = self._conn.execute(
+                "SELECT language_code FROM business_owner_languages WHERE owner_user_id = ?",
+                (str(owner_user_id),),
+            ).fetchone()
+        return row[0] if row else "en"
 
     @staticmethod
     def _conn_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -180,6 +247,7 @@ class BusinessStateDB:
         except (TypeError, ValueError):
             d["paused_chats"] = []
         d["can_reply"] = bool(d.get("can_reply"))
+        d["can_delete_all_messages"] = bool(d.get("can_delete_all_messages"))
         d["is_enabled"] = bool(d.get("is_enabled"))
         d["auto_draft"] = bool(d.get("auto_draft", 1))
         return d
@@ -234,6 +302,250 @@ class BusinessStateDB:
                 (payload, time.time(), str(connection_id)),
             )
             self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # Timed auto-reply (custody) sessions.
+    # ------------------------------------------------------------------
+
+    def start_telegram_business_auto_session(
+        self,
+        *,
+        connection_id: str,
+        customer_chat_id: str,
+        owner_user_id: str,
+        duration_seconds: float,
+        source: str = "draft_button",
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Open a new custody session for one customer chat.
+
+        A live window is never replaced (so a second button tap cannot orphan
+        it); an expired-but-open row is closed first. Returns ``{}`` when a
+        live window already exists.
+        """
+        started = now if now is not None else time.time()
+        expires = started + max(1.0, float(duration_seconds))
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM business_auto_sessions "
+                "WHERE connection_id = ? AND customer_chat_id = ? "
+                "AND ended_at IS NULL ORDER BY session_id DESC LIMIT 1",
+                (str(connection_id), str(customer_chat_id)),
+            ).fetchone()
+            if existing is not None:
+                if float(existing["expires_at"]) > started:
+                    # A live window already owns this chat; never let a
+                    # second tap replace it and orphan its panel.
+                    return {}
+                self._conn.execute(
+                    "UPDATE business_auto_sessions SET ended_at = ?, "
+                    "end_reason = 'expired' WHERE session_id = ? "
+                    "AND ended_at IS NULL",
+                    (started, int(existing["session_id"])),
+                )
+            cur = self._conn.execute(
+                """
+                INSERT INTO business_auto_sessions (
+                    connection_id, customer_chat_id, owner_user_id,
+                    started_at, expires_at, reply_count, source
+                ) VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    str(connection_id), str(customer_chat_id),
+                    str(owner_user_id), started, expires, str(source),
+                ),
+            )
+            self._conn.commit()
+            session_id = int(cur.lastrowid or 0)
+        return self.get_telegram_business_auto_session(session_id) or {}
+
+    def get_telegram_business_auto_session(
+        self, session_id: int
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM business_auto_sessions WHERE session_id = ?",
+                (int(session_id),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_active_telegram_business_auto_session(
+        self,
+        connection_id: str,
+        customer_chat_id: str,
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the live session, closing it first when its window elapsed."""
+        cutoff = now if now is not None else time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM business_auto_sessions "
+                "WHERE connection_id = ? AND customer_chat_id = ? "
+                "AND ended_at IS NULL ORDER BY session_id DESC LIMIT 1",
+                (str(connection_id), str(customer_chat_id)),
+            ).fetchone()
+            if row is not None and float(row["expires_at"]) <= cutoff:
+                self._conn.execute(
+                    "UPDATE business_auto_sessions SET ended_at = ?, end_reason = 'expired' "
+                    "WHERE session_id = ? AND ended_at IS NULL",
+                    (cutoff, int(row["session_id"])),
+                )
+                self._conn.commit()
+                return None
+        return dict(row) if row is not None else None
+
+    def claim_telegram_business_auto_reply(
+        self,
+        session_id: int,
+        *,
+        max_replies: int,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically reserve one auto-reply slot inside a live session.
+
+        The 100-reply ceiling is an abuse breaker, not a regular quota: the
+        session normally ends only when its wall-clock window expires.
+        """
+        cutoff = now if now is not None else time.time()
+        ceiling = max(1, int(max_replies))
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE business_auto_sessions SET reply_count = reply_count + 1, "
+                "last_reply_at = ? WHERE session_id = ? AND ended_at IS NULL "
+                "AND expires_at > ? AND reply_count < ?",
+                (cutoff, int(session_id), cutoff, ceiling),
+            )
+            self._conn.commit()
+            if not cur.rowcount:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM business_auto_sessions WHERE session_id = ?",
+                (int(session_id),),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def end_telegram_business_auto_session(
+        self,
+        session_id: int,
+        *,
+        reason: str,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Close one open session and return its prior row (once)."""
+        ended = now if now is not None else time.time()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM business_auto_sessions "
+                "WHERE session_id = ? AND ended_at IS NULL",
+                (int(session_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute(
+                "UPDATE business_auto_sessions SET ended_at = ?, end_reason = ? "
+                "WHERE session_id = ? AND ended_at IS NULL",
+                (ended, str(reason), int(session_id)),
+            )
+            self._conn.commit()
+        return dict(row)
+
+    def end_telegram_business_auto_sessions_for_chat(
+        self,
+        connection_id: str,
+        customer_chat_id: str,
+        *,
+        reason: str,
+        now: Optional[float] = None,
+    ) -> int:
+        ended = now if now is not None else time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE business_auto_sessions SET ended_at = ?, end_reason = ? "
+                "WHERE connection_id = ? AND customer_chat_id = ? AND ended_at IS NULL",
+                (ended, str(reason), str(connection_id), str(customer_chat_id)),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
+    def end_telegram_business_auto_sessions_for_connection(
+        self,
+        connection_id: str,
+        *,
+        reason: str,
+        now: Optional[float] = None,
+    ) -> int:
+        ended = now if now is not None else time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE business_auto_sessions SET ended_at = ?, end_reason = ? "
+                "WHERE connection_id = ? AND ended_at IS NULL",
+                (ended, str(reason), str(connection_id)),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
+    def end_all_telegram_business_auto_sessions(
+        self, *, reason: str, now: Optional[float] = None
+    ) -> int:
+        ended = now if now is not None else time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE business_auto_sessions SET ended_at = ?, end_reason = ? "
+                "WHERE ended_at IS NULL",
+                (ended, str(reason)),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
+    def expire_telegram_business_auto_sessions(
+        self, *, now: Optional[float] = None
+    ) -> int:
+        cutoff = now if now is not None else time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE business_auto_sessions SET ended_at = ?, end_reason = 'expired' "
+                "WHERE ended_at IS NULL AND expires_at <= ?",
+                (cutoff, cutoff),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
+    def list_active_telegram_business_auto_sessions(
+        self,
+        *,
+        connection_ids: Optional[List[str]] = None,
+        now: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        cutoff = now if now is not None else time.time()
+        sql = (
+            "SELECT * FROM business_auto_sessions "
+            "WHERE ended_at IS NULL AND expires_at > ?"
+        )
+        params: List[Any] = [cutoff]
+        if connection_ids:
+            marks = ",".join("?" for _ in connection_ids)
+            sql += f" AND connection_id IN ({marks})"
+            params.extend(str(value) for value in connection_ids)
+        sql += " ORDER BY started_at DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def has_auto_draft_for_customer_message(
+        self, connection_id: str, customer_msg_id: Optional[str]
+    ) -> bool:
+        """Return whether this customer message was already auto-answered."""
+        if customer_msg_id is None or str(customer_msg_id) == "":
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM business_drafts "
+                "WHERE connection_id = ? AND customer_msg_id = ? "
+                "AND auto_session_id IS NOT NULL LIMIT 1",
+                (str(connection_id), str(customer_msg_id)),
+            ).fetchone()
+        return row is not None
 
     # ------------------------------------------------------------------
     # Per-chat screening and enforcement state.
@@ -427,6 +739,25 @@ class BusinessStateDB:
             self._conn.commit()
             return int(cur.rowcount)
 
+    def resolve_pending_telegram_business_drafts(
+        self,
+        connection_id: str,
+        customer_chat_id: str,
+        *,
+        status: str = "discarded",
+    ) -> int:
+        """Close every pending draft for a chat (used by pause/custody)."""
+        if status not in {"discarded", "superseded", "risk_blocked"}:
+            raise ValueError(f"invalid pending draft resolution: {status}")
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE business_drafts SET status = ?, updated_at = ? "
+                "WHERE connection_id = ? AND customer_chat_id = ? AND status = 'pending'",
+                (str(status), time.time(), str(connection_id), str(customer_chat_id)),
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
+
     # ------------------------------------------------------------------
     # Drafts
     # ------------------------------------------------------------------
@@ -440,6 +771,11 @@ class BusinessStateDB:
         customer_msg_id: Optional[str],
         customer_text: str,
         draft_text: str,
+        owner_draft_text: Optional[str] = None,
+        customer_language_code: Optional[str] = None,
+        owner_language_code: Optional[str] = None,
+        customer_is_premium: bool = False,
+        auto_session_id: Optional[int] = None,
         ttl_seconds: float = 86400.0,
     ) -> int:
         """Insert a pending draft row and return its draft_id.
@@ -479,13 +815,20 @@ class BusinessStateDB:
                 INSERT INTO business_drafts (
                     connection_id, owner_chat_id, customer_chat_id,
                     customer_msg_id, customer_text, draft_text,
-                    status, created_at, updated_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                    owner_draft_text, customer_language_code, owner_language_code,
+                    customer_is_premium, auto_session_id, status,
+                    created_at, updated_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                 """,
                 (
                     str(connection_id), str(owner_chat_id), str(customer_chat_id),
                     str(customer_msg_id) if customer_msg_id is not None else None,
                     customer_text, draft_text,
+                    owner_draft_text,
+                    str(customer_language_code) if customer_language_code else None,
+                    str(owner_language_code) if owner_language_code else None,
+                    int(customer_is_premium),
+                    int(auto_session_id) if auto_session_id is not None else None,
                     now, now, now + max(60.0, float(ttl_seconds)),
                 ),
             )
@@ -508,6 +851,27 @@ class BusinessStateDB:
                 "UPDATE business_drafts SET owner_message_id = ?, updated_at = ? "
                 "WHERE draft_id = ?",
                 (str(owner_message_id), time.time(), int(draft_id)),
+            )
+            self._conn.commit()
+
+    def set_telegram_business_draft_auto_session(
+        self, draft_id: int, session_id: int
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE business_drafts SET auto_session_id = ?, updated_at = ? "
+                "WHERE draft_id = ?",
+                (int(session_id), time.time(), int(draft_id)),
+            )
+            self._conn.commit()
+
+    def clear_telegram_business_draft_auto_session(self, draft_id: int) -> None:
+        """Downgrade a failed auto-send row back to a normal manual draft."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE business_drafts SET auto_session_id = NULL, updated_at = ? "
+                "WHERE draft_id = ?",
+                (time.time(), int(draft_id)),
             )
             self._conn.commit()
 
@@ -638,6 +1002,12 @@ class BusinessStateDB:
                 "WHERE created_at < ?",
                 (cutoff,),
             )
+            sessions = self._conn.execute(
+                "DELETE FROM business_auto_sessions "
+                "WHERE (ended_at IS NOT NULL AND ended_at < ?) "
+                "OR (ended_at IS NULL AND expires_at < ?)",
+                (cutoff, cutoff),
+            )
             controls = self._conn.execute(
                 "DELETE FROM business_chat_controls "
                 "WHERE connection_id NOT IN (SELECT connection_id FROM business_connections) "
@@ -654,5 +1024,6 @@ class BusinessStateDB:
             self._conn.commit()
             return (
                 int(drafts.rowcount) + int(events.rowcount)
+                + int(sessions.rowcount)
                 + int(controls.rowcount) + int(connections.rowcount)
             )

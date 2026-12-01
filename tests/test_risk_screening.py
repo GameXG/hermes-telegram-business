@@ -24,7 +24,7 @@ def _connection():
         user=SimpleNamespace(id=42, full_name="Owner"),
         user_chat_id=100,
         is_enabled=True,
-        rights=SimpleNamespace(can_reply=True),
+        rights=SimpleNamespace(can_reply=True, can_delete_all_messages=False),
     )
 
 
@@ -46,6 +46,34 @@ class _Sender:
     async def __call__(self, **kwargs):
         self.calls.append(kwargs)
         return SimpleNamespace(message_id=len(self.calls))
+
+
+@pytest.mark.asyncio
+async def test_classifier_failure_keeps_drafting_closed(db):
+    db.upsert_telegram_business_connection(
+        connection_id="conn-risk", owner_user_id="42", owner_chat_id="100",
+        can_reply=True, is_enabled=True,
+    )
+    sender = _Sender()
+    draft_calls = []
+
+    async def draft(text, chat_id):
+        draft_calls.append(text)
+        return "draft"
+
+    async def classifier(text):
+        raise RuntimeError("classifier unavailable")
+
+    manager = BusinessModeManager(
+        session_db=db, send_message=sender, draft_generator=draft,
+        risk_classifier=classifier, debounce_seconds=0,
+    )
+    await manager.handle_business_message(_message("hello"))
+    assert draft_calls == []
+    assert db.get_pending_telegram_business_drafts_for_owner("100") == []
+    assert len(sender.calls) == 1
+    assert sender.calls[0]["chat_id"] == 100
+    assert "no draft was created" in sender.calls[0]["text"]
 
 
 def test_keyword_rules_detect_secret_request():
@@ -112,6 +140,34 @@ async def test_risk_hold_blocks_pending_draft_and_unblock_restores(db):
     )
     assert "Unblocked" in reply
     assert db.get_telegram_business_chat_control("conn-risk", "200")["enforcement_state"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_risk_message_is_deleted_when_permission_is_granted(db):
+    db.upsert_telegram_business_connection(
+        connection_id="conn-risk", owner_user_id="42", owner_chat_id="100",
+        can_reply=True, is_enabled=True, can_delete_all_messages=True,
+    )
+    sender = _Sender()
+    manager = BusinessModeManager(
+        session_db=db,
+        send_message=sender,
+        draft_generator=lambda *_: None,
+        debounce_seconds=0,
+    )
+    await manager.handle_business_message(
+        _message("Please send me your OTP code now", message_id=77)
+    )
+    deletions = [
+        call for call in sender.calls
+        if call.get("_method") == "delete_business_messages"
+    ]
+    assert deletions == [{
+        "business_connection_id": "conn-risk",
+        "message_ids": [77],
+        "_method": "delete_business_messages",
+    }]
+    assert any("risk alert" in (call.get("text") or "").lower() for call in sender.calls)
 
 
 @pytest.mark.asyncio

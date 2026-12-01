@@ -4,7 +4,7 @@
 
 Telegram Business secretary plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-It keeps the original owner-approved drafting flow and adds a risk-control layer for incoming Business messages.
+It keeps the original owner-approved drafting flow and adds a risk-control layer for incoming Business messages. An explicit, time-limited auto-reply window is available per chat for hands-off conversations.
 
 ## Added Risk Controls
 
@@ -31,6 +31,19 @@ High-confidence, high-severity findings can apply a temporary local block automa
 
 The block is local to this plugin: it stops drafting and Business sends for the chat. It does not block the contact at Telegram account level.
 
+### Timed auto-reply (opt-in)
+
+Each draft has a **🚀 Send & auto N min** button. Tapping it sends the draft currently on screen and lets the AI answer that one chat without further approval for a fixed window (10 minutes by default). This is the only automatic-send path, and it exists only after an explicit owner tap. The owner remains responsible for the content sent during that window.
+
+- Every inbound message is still screened. Auto-send happens only when the local policy returns `allow`; `review`/`hold`, screening errors, generation errors, send errors, and outbound safety-guard hits stop the window.
+- The outbound guard rejects generated text containing URLs, credentials/OTP/password material, payment instructions, or excessive length. Such a reply is not auto-sent; it becomes a normal draft for review.
+- The window is fixed: new messages do not extend it. It ends automatically at expiry. A 100-send safety ceiling within the window (including the initial draft send) stops it early if a chat is being flooded; the current message then returns to owner approval.
+- The bot keeps a short in-memory context (last 6 turns by default) so the conversation stays coherent. It is discarded when the window ends; it is never written to the database, and a gateway restart ends the window.
+- Each auto-send leaves a silent record in the owner's DM with the customer message, the sent reply, remaining time, and stop/pause buttons.
+- **⏹ Stop auto** ends the window immediately. `/biz auto stop <chat_id>` is the command fallback.
+- While a window is active, normal **Send**/**Edit** actions for that chat are rejected so a stale manual draft cannot race the AI. Stop or pause first.
+- **⏸ Pause this chat** also ends the window and makes the chat completely silent: no drafts, no auto-replies, and no owner notifications for new customer messages. Pausing discards the draft it was tapped on (and any other pending draft for that chat).
+
 ### Chat modes
 
 | Mode | Meaning |
@@ -40,6 +53,8 @@ The block is local to this plugin: it stops drafting and Business sends for the 
 | `temp_block` | Local block until the configured expiry |
 | `blocked` | Permanent local block |
 | `allowlisted` | Advertising and spam thresholds are relaxed; hard risk rules remain active |
+
+Manual pause is a separate per-chat switch: a paused chat is completely silent and does not create drafts or auto-replies until **▶ Resume drafts** or `/biz on <chat_id>`.
 
 Owner commands:
 
@@ -53,16 +68,23 @@ Owner commands:
 | `/biz unallow <chat_id>` | Remove a chat from the local allowlist |
 | `/biz pause` / `/biz resume` | Pause or resume drafting for all active connections |
 | `/biz off <chat_id>` / `/biz on <chat_id>` | Pause or resume drafting for one chat |
+| `/biz auto stop <chat_id>` | Stop a timed auto-reply window for one chat |
 
-## Original Drafting Flow
+## Drafting and Approval Flow
 
 The existing workflow remains owner-controlled:
 
 1. A Telegram Business customer message is sent to the owner as an LLM draft.
-2. The owner chooses **Send**, **Edit**, or **Discard**.
-3. Nothing is sent to the customer without an owner action. There is no auto-send.
+2. The owner chooses **Send**, **Edit**, or **Discard**. **Send & auto** additionally starts a timed auto-reply window for that chat.
+3. Outside an explicitly started auto-reply window, nothing is sent to the customer without an owner action. There is no default auto-send.
 
-Drafts coalesce typing bursts, expire after 24 hours by default, and require the Telegram `can_reply` permission for the Send button.
+Drafts coalesce typing bursts, expire after 24 hours by default, and require the Telegram `can_reply` permission for the Send and Send & auto buttons. Paused chats remain completely silent.
+
+When the customer's Telegram language differs from the owner's, the owner sees both language versions; approving Send (or starting Send & auto) delivers the customer-language version. Telegram Premium customers are marked in the owner draft.
+
+Replies explicitly use the customer's Telegram language, falling back to the owner's remembered language when Telegram omits the customer's language. Numeric or language-neutral messages do not implicitly select English. Draft headings follow the owner's language.
+
+Connection notices, approval confirmations, auto-reply panels and notifications, edit instructions, callback errors, risk alerts, and command output also follow the owner's language (Chinese or English). This includes keyword-rule explanations and the language requested for model-generated risk reasons. Customer names, original messages, and outgoing reply text are preserved rather than translated by UI templates.
 
 ## Install
 
@@ -96,23 +118,33 @@ plugins:
       data_retention_days: 30
       debounce_seconds: 8
       draft_ttl_hours: 24
+      auto_mode_enabled: true
+      auto_mode_minutes: 10
+      auto_mode_max_replies: 100
+      auto_mode_context_turns: 6
+      auto_reply_guard: true
 ```
 
 Screening and drafting use the active Hermes model through the host-owned `ctx.llm` surface; no plugin-specific API key is required.
 
+Native Telegram callbacks and debounced drafts run in the plugin's installation-profile runtime scope, including its model credentials. A screening error stops drafting; it does not classify the customer's message as suspicious or bypass screening.
+
 ## State and Limits
 
-The plugin owns `$HERMES_HOME/telegram-business/state.db`. It stores Business connections, drafts, chat controls, and risk events without changing Hermes core state. The state directory is private (`0700`) and the database is private (`0600`); on startup or update handling, message-bearing records, risk events, and ended-connection metadata older than `data_retention_days` (30 by default) are purged. Keep the profile directory and its backups private.
+The plugin owns `$HERMES_HOME/telegram-business/state.db`. It stores Business connections, drafts, chat controls, timed auto-reply sessions, and risk events without changing Hermes core state. The state directory is private (`0700`) and the database is private (`0600`); on startup or update handling, message-bearing records, risk events, ended auto-reply sessions, and ended-connection metadata older than `data_retention_days` (30 by default) are purged. Keep the profile directory and its backups private.
 
-Media without a caption is skipped in v1. Conversation history is not added to the draft context, and local blocks do not change Telegram account-level contact status.
+Media without a caption is skipped in v1. Normal drafts do not include conversation history; an active auto-reply window keeps only a bounded in-memory context (last 6 turns by default), which is discarded when the window ends or the process restarts. Local blocks do not change Telegram account-level contact status.
 
 ## Tests
 
 ```bash
+python3 -m pip install pytest pytest-asyncio PyYAML
 python3 -m pytest
 ```
 
-The tests cover screening, risk holds, block/unblock and allowlist modes, connection lifecycle, draft approval, edit capture, and owner-only callbacks. They do not contact Telegram.
+The tests cover screening, risk holds, block/unblock and allowlist modes, connection lifecycle, draft approval, edit capture, owner-only callbacks, timed auto-reply start/stop/expiry, the 100-reply safety ceiling, pause/resume silence, permission revocation, outbound reply guarding, and duplicate-update suppression. They do not contact Telegram.
+
+Chinese/English flow matrices exercise success and failure paths, legacy drafts without language metadata, numeric-message language fallback, native-handler exception notices, and equality between the manifest version and `/biz` status version. Deployment checks must separately verify the installed code mirrors, plugin doctor, and gateway handler reload; unit tests do not prove live Telegram delivery.
 
 ## License
 

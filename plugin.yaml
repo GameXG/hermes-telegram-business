@@ -1,12 +1,12 @@
 name: telegram-business
-version: 1.1.0
+version: 1.2.0
 description: >
-  Observe-with-approval Telegram Business Mode (secretary bot). Drafts
-  replies to incoming customer messages on a connected Telegram Business
-  account and DMs them to the owner with [Send] [Edit] [Discard] inline
-  buttons — nothing reaches the customer until the owner approves.
-  No auto-send exists, even when can_reply is granted. Incoming messages are
-  screened for scams, phishing, advertising, and spam; owners can hold,
-  locally block, unblock, and allowlist customer chats.
+  Telegram Business Mode (secretary bot) with owner-approved drafting.
+  Drafts replies to incoming customer messages on a connected Telegram
+  Business account and DMs them to the owner with [Send] [Edit] [Discard]
+  inline buttons. The owner can start a time-limited auto-reply window for
+  one chat; it still screens every message and stops on risk, failure, or
+  expiry. Owners can pause/resume drafting per chat, hold, locally block,
+  unblock, and allowlist customer chats.
 author: "Nous Research"
 homepage: https://github.com/NousResearch/hermes-telegram-business

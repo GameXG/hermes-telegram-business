@@ -59,9 +59,10 @@ def content_hash(text: str) -> str:
     return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
 
 
-def scan_keywords(text: str) -> ScreeningResult:
+def scan_keywords(text: str, *, language: str = "zh") -> ScreeningResult:
     """Run high-precision rules before any model call."""
     normalized = normalize_text(text)
+    chinese = str(language).lower().startswith("zh")
     hits: List[str] = []
     reasons: List[str] = []
     indicators: List[str] = []
@@ -76,7 +77,7 @@ def scan_keywords(text: str) -> ScreeningResult:
             0.95,
             True,
             r"(?:verify|confirm|unlock|suspend|login|sign.?in|验证|登录|解冻).{0,80}(?:account|wallet|账户|钱包|账号)",
-            "要求验证或恢复账户",
+            ("Requests account verification or recovery", "要求验证或恢复账户"),
             "login_request",
         ),
         (
@@ -85,7 +86,7 @@ def scan_keywords(text: str) -> ScreeningResult:
             0.98,
             True,
             r"(?:otp|one.?time|verification code|password|seed phrase|private key|验证码|密码|助记词|私钥)",
-            "涉及验证码、密码或密钥",
+            ("Involves verification codes, passwords, or keys", "涉及验证码、密码或密钥"),
             "credential_request",
         ),
         (
@@ -94,7 +95,7 @@ def scan_keywords(text: str) -> ScreeningResult:
             0.90,
             True,
             r"(?:pay|payment|transfer|deposit|fee|付款|转账|汇款|保证金|预付款).{0,80}(?:urgent|immediately|today|马上|立即|紧急)",
-            "以紧迫理由要求付款",
+            ("Requests payment under urgency", "以紧迫理由要求付款"),
             "urgent_payment",
         ),
         (
@@ -103,7 +104,7 @@ def scan_keywords(text: str) -> ScreeningResult:
             0.86,
             True,
             r"(?:guaranteed|risk.?free|double your|稳赚|保本|高收益|翻倍).{0,60}(?:investment|crypto|投资|加密|理财)",
-            "承诺无风险或保证收益",
+            ("Promises risk-free or guaranteed returns", "承诺无风险或保证收益"),
             "investment_pitch",
         ),
         (
@@ -112,7 +113,7 @@ def scan_keywords(text: str) -> ScreeningResult:
             0.78,
             False,
             r"(?:bit\.ly|tinyurl\.com|t\.co|goo\.gl|is\.gd|cutt\.ly|登录|验证).{0,100}(?:https?://|www\.)",
-            "包含短链接或可疑验证链接",
+            ("Contains a short or suspicious verification link", "包含短链接或可疑验证链接"),
             "suspicious_url",
         ),
         (
@@ -121,7 +122,7 @@ def scan_keywords(text: str) -> ScreeningResult:
             0.62,
             False,
             r"(?:buy now|limited offer|discount|promo|affiliate|推广|优惠|折扣|代理|加盟|招聘)",
-            "疑似未经请求的推广内容",
+            ("Potential unsolicited promotional content", "疑似未经请求的推广内容"),
             "promotion",
         ),
     )
@@ -129,7 +130,7 @@ def scan_keywords(text: str) -> ScreeningResult:
     for code, rule_category, rule_score, is_hard, pattern, reason, indicator in rules:
         if re.search(pattern, normalized, re.IGNORECASE):
             hits.append(code)
-            reasons.append(reason)
+            reasons.append(reason[1] if chinese else reason[0])
             indicators.append(indicator)
             if rule_score >= score:
                 category = rule_category
@@ -139,7 +140,7 @@ def scan_keywords(text: str) -> ScreeningResult:
     urls = _URL.findall(normalized)
     if len(urls) >= 3:
         hits.append("many_urls")
-        reasons.append("包含多个外部链接")
+        reasons.append("包含多个外部链接" if chinese else "Contains multiple external links")
         indicators.append("url_density")
         if score < 0.65:
             category = "spam"
@@ -161,6 +162,41 @@ def scan_keywords(text: str) -> ScreeningResult:
         action=action,
         source="rules",
     )
+
+
+_OUTBOUND_SECRET = re.compile(
+    r"(?:otp|one.?time|verification code|password|seed phrase|private key|"
+    r"验证码|密码|助记词|私钥)",
+    re.IGNORECASE,
+)
+_OUTBOUND_PAYMENT = re.compile(
+    r"(?:\bpayment\b|\binvoice\b|\brefund\b|please pay|pay now|"
+    r"send (?:the )?(?:money|payment)|transfer (?:the )?(?:money|funds|payment)|"
+    r"支付|付款|转账|汇款|打款|收款|保证金|预付款|退款)",
+    re.IGNORECASE,
+)
+
+
+def outbound_reply_violation(text: str, *, max_chars: int = 1000) -> Optional[str]:
+    """Return a reason code when an auto-generated reply is unsafe to send.
+
+    Auto-reply mode has no human review, so the guard deliberately fails
+    closed on links, credentials, payment instructions, and oversized output.
+    A violation is not a risk finding about the customer; it only downgrades
+    the reply to the normal owner-approval flow.
+    """
+    normalized = normalize_text(text)
+    if not normalized:
+        return "empty"
+    if len(str(text or "")) > max(1, int(max_chars)):
+        return "length"
+    if _URL.search(normalized):
+        return "link"
+    if _OUTBOUND_SECRET.search(normalized):
+        return "secret"
+    if _OUTBOUND_PAYMENT.search(normalized):
+        return "payment"
+    return None
 
 
 def parse_llm_result(raw: Any) -> Mapping[str, Any]:

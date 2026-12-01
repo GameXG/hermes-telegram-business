@@ -90,6 +90,31 @@ class TestBusinessConnectionPersistence:
     def test_get_returns_none_for_unknown(self, db):
         assert db.get_telegram_business_connection("missing") is None
 
+    def test_delete_permission_and_owner_language_round_trip(self, db):
+        db.upsert_telegram_business_connection(
+            connection_id="c1", owner_user_id="42",
+            owner_chat_id="100", can_reply=True, is_enabled=True,
+            can_delete_all_messages=True,
+        )
+        row = db.get_telegram_business_connection("c1")
+        assert row["can_delete_all_messages"] is True
+        assert db.owner_language("42") == "en"
+        db.owner_language("42", "zh-CN")
+        assert db.owner_language("42") == "zh-CN"
+
+    def test_localized_draft_metadata_round_trip(self, db):
+        draft_id = db.create_telegram_business_draft(
+            connection_id="c1", owner_chat_id="100", customer_chat_id="200",
+            customer_msg_id="m1", customer_text="hello", draft_text="Hello",
+            owner_draft_text="你好", customer_language_code="en",
+            owner_language_code="zh-CN", customer_is_premium=True,
+        )
+        row = db.get_telegram_business_draft(draft_id)
+        assert row["owner_draft_text"] == "你好"
+        assert row["customer_language_code"] == "en"
+        assert row["owner_language_code"] == "zh-CN"
+        assert row["customer_is_premium"] == 1
+
 
 
 class TestBusinessDraftLifecycle:
@@ -188,7 +213,7 @@ class TestBusinessDraftLifecycle:
             ttl_seconds=60.0,
         )
         expires_at = db.get_telegram_business_draft(did)["expires_at"]
-        assert db.claim_telegram_business_draft_for_send(now=expires_at + 1) is None
+        assert db.claim_telegram_business_draft_for_send(did, now=expires_at + 1) is None
         assert db.get_telegram_business_draft(did)["status"] == "expired"
 
     def test_stale_send_claim_is_expired(self, db):
@@ -272,13 +297,20 @@ class TestBusinessDraftLifecycle:
 
 def _fake_business_connection(
     *, conn_id="conn1", owner_id=42, owner_chat=100,
-    is_enabled=True, can_reply=True,
+    is_enabled=True, can_reply=True, can_delete_all_messages=False,
+    language_code=None,
 ) -> Any:
     """Build a duck-typed BusinessConnection good enough for the manager."""
-    rights = SimpleNamespace(can_reply=can_reply) if can_reply is not None else None
+    rights = (
+        SimpleNamespace(
+            can_reply=can_reply,
+            can_delete_all_messages=can_delete_all_messages,
+        )
+        if can_reply is not None else None
+    )
     return SimpleNamespace(
         id=conn_id,
-        user=SimpleNamespace(id=owner_id, full_name="Owner"),
+        user=SimpleNamespace(id=owner_id, full_name="Owner", language_code=language_code),
         user_chat_id=owner_chat,
         is_enabled=is_enabled,
         rights=rights,
@@ -287,7 +319,8 @@ def _fake_business_connection(
 
 def _fake_business_message(
     *, conn_id="conn1", customer_chat_id=200, customer_id=999,
-    text="Hi there", msg_id=42,
+    text="Hi there", msg_id=42, sender_business_bot=None,
+    language_code=None, is_premium=False,
 ) -> Any:
     """Build a duck-typed business_message-style PTB Message."""
     return SimpleNamespace(
@@ -295,11 +328,13 @@ def _fake_business_message(
         chat=SimpleNamespace(id=customer_chat_id, type="private"),
         from_user=SimpleNamespace(
             id=customer_id, full_name="Customer Carol",
-            first_name="Carol", username="carol",
+            first_name="Carol", username="carol", language_code=language_code,
+            is_premium=is_premium,
         ),
         text=text,
         caption=None,
         message_id=msg_id,
+        sender_business_bot=sender_business_bot,
     )
 
 
@@ -321,7 +356,7 @@ class _SentRecorder:
 
 
 def _make_manager(db, *, draft_text="Draft reply!", draft_fails=False,
-                  send_recorder=None, debounce=0.0):
+                  send_recorder=None, debounce=0.0, localized_draft=None):
     from telegram_business_plugin.manager import BusinessModeManager
 
     async def _draft(customer_text: str, customer_chat_id: str) -> str:
@@ -334,6 +369,7 @@ def _make_manager(db, *, draft_text="Draft reply!", draft_fails=False,
         session_db=db,
         send_message=sender,
         draft_generator=_draft,
+        localized_draft_generator=localized_draft,
         debounce_seconds=debounce,
     )
     return mgr, sender
@@ -352,6 +388,17 @@ class TestConnectionLifecycle:
         assert len(sender.calls) == 1
         assert sender.calls[0]["chat_id"] == 100
         assert "Business assistant" in sender.calls[0]["text"]
+
+    @pytest.mark.asyncio
+    async def test_chinese_connection_localizes_onboarding(self, db):
+        mgr, sender = _make_manager(db)
+        await mgr.handle_connection_update(
+            _fake_business_connection(language_code="zh-CN")
+        )
+        assert "已连接" in sender.calls[0]["text"]
+        assert db.owner_language("42") == "zh-CN"
+        await mgr.handle_connection_update(_fake_business_connection())
+        assert db.owner_language("42") == "zh-CN"
 
     @pytest.mark.asyncio
     async def test_repeat_connection_does_not_resend_onboarding(self, db):
@@ -382,6 +429,46 @@ class TestConnectionLifecycle:
 
 
 class TestBusinessMessageDraftFlow:
+    @pytest.mark.parametrize(
+        "owner_language,customer_language,reply",
+        [
+            ("zh-hans", None, "你想了解什么呢？"),
+            ("zh-CN", "zh-CN", "你想了解什么呢？"),
+            ("en", None, "What would you like to know?"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_numeric_message_has_explicit_reply_language(
+        self, db, owner_language, customer_language, reply,
+    ):
+        calls = []
+
+        async def localized(text, chat_id, owner_code, customer_code):
+            calls.append((text, owner_code, customer_code))
+            return {"owner_text": reply, "customer_text": reply}
+
+        manager, sender = _make_manager(db, localized_draft=localized)
+        await manager.handle_connection_update(
+            _fake_business_connection(language_code=owner_language)
+        )
+        sender.calls.clear()
+        await manager.handle_business_message(
+            _fake_business_message(text="111", language_code=customer_language)
+        )
+        assert calls == [("111", owner_language, customer_language or owner_language)]
+        draft = db.get_pending_telegram_business_drafts_for_owner("100")[0]
+        assert draft["draft_text"] == reply
+        assert draft["owner_draft_text"] is None
+        assert draft["owner_language_code"] == owner_language
+        assert draft["customer_language_code"] == (customer_language or owner_language)
+        assert reply in sender.calls[0]["text"]
+        if owner_language.startswith("zh"):
+            assert "Customer Carol 发来消息" in sender.calls[0]["text"]
+            assert "建议回复" in sender.calls[0]["text"]
+            assert "Suggested reply" not in sender.calls[0]["text"]
+        else:
+            assert "Suggested reply" in sender.calls[0]["text"]
+
     @pytest.mark.asyncio
     async def test_incoming_customer_message_drafts_and_dms_owner(self, db):
         mgr, sender = _make_manager(db, draft_text="Hey, thanks for reaching out!")
@@ -401,6 +488,50 @@ class TestBusinessMessageDraftFlow:
         drafts = db.get_pending_telegram_business_drafts_for_owner("100")
         assert len(drafts) == 1
         assert drafts[0]["draft_text"] == "Hey, thanks for reaching out!"
+
+    @pytest.mark.parametrize("message_text", ["Hi!", "111"])
+    @pytest.mark.asyncio
+    async def test_language_mismatch_shows_bilingual_draft_and_sends_customer_version(self, db, message_text):
+        async def localized(text, chat_id, owner_language, customer_language):
+            assert text == message_text
+            assert chat_id == "200"
+            assert owner_language == "zh-CN"
+            assert customer_language == "en"
+            return {"owner_text": "你好！", "customer_text": "Hello!"}
+
+        mgr, sender = _make_manager(db, localized_draft=localized)
+        await mgr.handle_connection_update(
+            _fake_business_connection(language_code="zh-CN")
+        )
+        sender.calls.clear()
+        await mgr.handle_business_message(
+            _fake_business_message(
+                text=message_text, language_code="en", is_premium=True,
+            )
+        )
+        owner_msg = sender.calls[0]
+        assert "你的语言版本" in owner_msg["text"]
+        assert "你好！" in owner_msg["text"]
+        assert "Hello!" in owner_msg["text"]
+        assert "Premium" in owner_msg["text"]
+
+        draft = db.get_pending_telegram_business_drafts_for_owner("100")[0]
+        assert draft["owner_draft_text"] == "你好！"
+        assert draft["draft_text"] == "Hello!"
+        assert draft["customer_is_premium"] == 1
+
+        async def answer(**kwargs):
+            return None
+
+        async def edit(**kwargs):
+            return None
+
+        await mgr.handle_callback(
+            data=f"bd:send:{draft['draft_id']}", caller_user_id="42",
+            answer=answer, edit_message_text=edit,
+        )
+        customer_messages = [call for call in sender.calls if call.get("chat_id") == 200]
+        assert customer_messages and customer_messages[0]["text"] == "Hello!"
 
     @pytest.mark.asyncio
     async def test_no_can_reply_drops_send_button(self, db, monkeypatch):
@@ -438,6 +569,31 @@ class TestBusinessMessageDraftFlow:
         mgr, sender = _make_manager(db)
         # No prior handle_connection_update — should silently skip.
         await mgr.handle_business_message(_fake_business_message())
+        assert sender.calls == []
+        assert db.get_pending_telegram_business_drafts_for_owner("100") == []
+
+    @pytest.mark.asyncio
+    async def test_owner_business_message_does_not_create_draft(self, db):
+        mgr, sender = _make_manager(db)
+        await mgr.handle_connection_update(_fake_business_connection())
+        sender.calls.clear()
+        await mgr.handle_business_message(
+            _fake_business_message(customer_id=42, text="Owner message")
+        )
+        assert sender.calls == []
+        assert db.get_pending_telegram_business_drafts_for_owner("100") == []
+
+    @pytest.mark.asyncio
+    async def test_bot_business_message_does_not_create_draft(self, db):
+        mgr, sender = _make_manager(db)
+        await mgr.handle_connection_update(_fake_business_connection())
+        sender.calls.clear()
+        await mgr.handle_business_message(
+            _fake_business_message(
+                text="Already sent by bot",
+                sender_business_bot=SimpleNamespace(id=1234),
+            )
+        )
         assert sender.calls == []
         assert db.get_pending_telegram_business_drafts_for_owner("100") == []
 
@@ -501,6 +657,99 @@ class TestBusinessMessageDraftFlow:
 
 
 class TestCallbackDispatch:
+    @pytest.mark.parametrize(
+        "status,expected",
+        [
+            ("sent", "已发送"),
+            ("edited", "已发送（已编辑）"),
+            ("discarded", "已丢弃"),
+            ("expired", "已过期"),
+            ("risk_blocked", "风险筛查拦截"),
+            ("awaiting_edit", "待编辑"),
+        ],
+    )
+    def test_resolved_message_localizes_headers_without_translating_content(self, status, expected):
+        from telegram_business_plugin.manager import BusinessModeManager
+
+        message = BusinessModeManager._render_resolved_message(
+            {
+                "customer_text": "111",
+                "draft_text": "Hello there",
+                "owner_language_code": "zh-hans",
+            },
+            status=status,
+        )
+        assert expected in message
+        assert "客户消息：" in message
+        assert "回复草稿：" in message
+        assert "111" in message
+        assert "Hello there" in message
+        assert "Customer wrote" not in message
+        assert "Draft was" not in message
+
+    @pytest.mark.parametrize(
+        "choice,expected", [("send", "已发送"), ("discard", "已丢弃"), ("edit", "待编辑")],
+    )
+    @pytest.mark.asyncio
+    async def test_chinese_owner_callbacks_localize_legacy_drafts(self, db, choice, expected):
+        manager, sender = _make_manager(db)
+        await manager.handle_connection_update(_fake_business_connection(language_code="zh-hans"))
+        sender.calls.clear()
+        draft_id = db.create_telegram_business_draft(
+            connection_id="conn1", owner_chat_id="100", customer_chat_id="200",
+            customer_msg_id="1", customer_text="111", draft_text="你好呀，请问有什么可以帮你？",
+        )
+        answers = []
+        edits = []
+
+        async def answer(**kwargs):
+            answers.append(kwargs)
+
+        async def edit(**kwargs):
+            edits.append(kwargs)
+
+        await manager.handle_callback(
+            data=f"bd:{choice}:{draft_id}", caller_user_id="42",
+            answer=answer, edit_message_text=edit,
+        )
+        assert edits and expected in edits[0]["text"]
+        assert "客户消息：" in edits[0]["text"]
+        assert "回复草稿：" in edits[0]["text"]
+        assert answers and any("\u4e00" <= character <= "\u9fff" for character in answers[0]["text"])
+        assert not any(word in edits[0]["text"] for word in ("Sent", "Discarded", "Customer wrote", "Draft was"))
+        customer_messages = [call for call in sender.calls if call.get("chat_id") == 200]
+        assert len(customer_messages) == (1 if choice == "send" else 0)
+        if choice == "edit":
+            assert "请回复" in edits[0]["text"]
+            await manager.maybe_handle_edit_capture(owner_chat_id="100", text="edited reply")
+            assert "已发送（已编辑）" in sender.calls[-1]["text"]
+            assert sender.calls[-1]["text"].endswith("edited reply")
+
+    @pytest.mark.asyncio
+    async def test_chinese_expired_draft_callback_is_localized(self, db):
+        manager, sender = _make_manager(db)
+        await manager.handle_connection_update(_fake_business_connection(language_code="zh-hans"))
+        sender.calls.clear()
+        draft_id = db.create_telegram_business_draft(
+            connection_id="conn1", owner_chat_id="100", customer_chat_id="200",
+            customer_msg_id="1", customer_text="111", draft_text="你好",
+        )
+        db.resolve_telegram_business_draft(draft_id, status="expired")
+        answers = []
+
+        async def answer(**kwargs):
+            answers.append(kwargs)
+
+        async def edit(**kwargs):
+            return None
+
+        await manager.handle_callback(
+            data=f"bd:send:{draft_id}", caller_user_id="42",
+            answer=answer, edit_message_text=edit,
+        )
+        assert "草稿已过期" in answers[0]["text"]
+        assert sender.calls == []
+
     @pytest.mark.asyncio
     async def test_send_button_delivers_to_customer_chat(self, db):
         mgr, sender = _make_manager(db, draft_text="hello there")
@@ -731,6 +980,16 @@ class TestBizCommand:
         assert "haven't connected" in reply.lower()
 
     @pytest.mark.asyncio
+    async def test_no_connection_menu_uses_current_language(self, db):
+        mgr, _ = _make_manager(db)
+        reply = await mgr.handle_biz_command(
+            owner_user_id="42", owner_chat_id="100", args=[],
+            language_code="zh-CN",
+        )
+        assert "还没有" in reply
+        assert "Business" in reply
+
+    @pytest.mark.asyncio
     async def test_status_with_connection(self, db):
         mgr, _ = _make_manager(db)
         await mgr.handle_connection_update(_fake_business_connection())
@@ -738,7 +997,35 @@ class TestBizCommand:
             owner_user_id="42", owner_chat_id="100", args=[],
         )
         assert "active" in reply
+        assert "Version: v1.2.0" in reply
+        assert "/biz risk list" in reply
         assert "drafting ON" in reply
+
+    @pytest.mark.asyncio
+    async def test_chinese_biz_menu_localizes_status_risk_and_help(self, db):
+        mgr, _ = _make_manager(db)
+        await mgr.handle_connection_update(
+            _fake_business_connection(language_code="zh-CN")
+        )
+        status = await mgr.handle_biz_command(
+            owner_user_id="42", owner_chat_id="100", args=[],
+        )
+        assert "状态" in status
+        assert "版本：v1.2.0" in status
+        assert "命令：" in status
+        assert "/biz risk list" in status
+        assert "drafting ON" not in status
+
+        risk = await mgr.handle_biz_command(
+            owner_user_id="42", owner_chat_id="100", args=["risk", "list"],
+        )
+        assert "没有风险暂停" in risk
+
+        help_text = await mgr.handle_biz_command(
+            owner_user_id="42", owner_chat_id="100", args=["unknown"],
+        )
+        assert "用法" in help_text
+        assert "/biz risk list" in help_text
 
     @pytest.mark.asyncio
     async def test_biz_command_rejects_non_owner_chat(self, db):
