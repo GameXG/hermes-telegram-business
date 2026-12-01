@@ -31,6 +31,8 @@ High-confidence, high-severity findings can apply a temporary local block automa
 
 The block is local to this plugin: it stops drafting and Business sends for the chat. It does not block the contact at Telegram account level.
 
+A **permanent** local block can also clear the whole conversation on both sides through the owner's MTProto helper session (`purge_history_on_block`, enabled by default). Temporary blocks never purge. The purge is irreversible; if the helper session or its venv is unavailable, the block stays in place and the owner receives a warning. A failed purge is not retried blindly.
+
 ### Timed auto-reply (opt-in)
 
 Each draft has a **🚀 Send & auto N min** button. Tapping it sends the draft currently on screen and lets the AI answer that one chat without further approval for a fixed window (10 minutes by default). This is the only automatic-send path, and it exists only after an explicit owner tap. The owner remains responsible for the content sent during that window.
@@ -123,6 +125,7 @@ plugins:
       auto_mode_max_replies: 100
       auto_mode_context_turns: 6
       auto_reply_guard: true
+      purge_history_on_block: true
 ```
 
 Screening and drafting use the active Hermes model through the host-owned `ctx.llm` surface; no plugin-specific API key is required.
@@ -133,6 +136,8 @@ Native Telegram callbacks and debounced drafts run in the plugin's installation-
 
 The plugin owns `$HERMES_HOME/telegram-business/state.db`. It stores Business connections, drafts, chat controls, timed auto-reply sessions, and risk events without changing Hermes core state. The state directory is private (`0700`) and the database is private (`0600`); on startup or update handling, message-bearing records, risk events, ended auto-reply sessions, and ended-connection metadata older than `data_retention_days` (30 by default) are purged. Keep the profile directory and its backups private.
 
+Permanent-block purge reuses the owner's `~/.hermes/my-telegram-helper` MTProto session and its venv. It does not print or store credentials. The deletion is irreversible and covers both sides; only run it with explicit owner confirmation.
+
 Media without a caption is skipped in v1. Normal drafts do not include conversation history; an active auto-reply window keeps only a bounded in-memory context (last 6 turns by default), which is discarded when the window ends or the process restarts. Local blocks do not change Telegram account-level contact status.
 
 ## Tests
@@ -142,7 +147,7 @@ python3 -m pip install pytest pytest-asyncio PyYAML
 python3 -m pytest
 ```
 
-The tests cover screening, risk holds, block/unblock and allowlist modes, connection lifecycle, draft approval, edit capture, owner-only callbacks, timed auto-reply start/stop/expiry, the 100-reply safety ceiling, pause/resume silence, permission revocation, outbound reply guarding, and duplicate-update suppression. They do not contact Telegram.
+The tests cover screening, risk holds, block/unblock and allowlist modes, connection lifecycle, draft approval, edit capture, owner-only callbacks, timed auto-reply start/stop/expiry, the 100-send safety ceiling, pause/resume silence, permission revocation, outbound reply guarding, duplicate-update suppression, and permanent-block history purging (with a fake purger; temporary blocks never purge). They do not contact Telegram.
 
 Chinese/English flow matrices exercise success and failure paths, legacy drafts without language metadata, numeric-message language fallback, native-handler exception notices, and equality between the manifest version and `/biz` status version. Deployment checks must separately verify the installed code mirrors, plugin doctor, and gateway handler reload; unit tests do not prove live Telegram delivery.
 

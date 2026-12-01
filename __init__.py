@@ -35,6 +35,7 @@ from typing import Any
 
 try:  # Normal package import (Hermes plugin loader, tests via conftest alias)
     from .manager import BusinessModeManager, CALLBACK_PREFIX, RISK_CALLBACK_PREFIX, _languages_differ
+    from .purge import purge_customer_chat
     from .state import BusinessStateDB
 except ImportError:  # pragma: no cover - loaded as a bare module (no package)
     import importlib.util as _ilu
@@ -50,6 +51,9 @@ except ImportError:  # pragma: no cover - loaded as a bare module (no package)
 
     _screening_mod = _load("screening")
     _sys.modules.setdefault("screening", _screening_mod)
+    _purge_mod = _load("purge")
+    _sys.modules.setdefault("purge", _purge_mod)
+    purge_customer_chat = _purge_mod.purge_customer_chat
     _manager_mod = _load("manager")
     _state_mod = _load("state")
     BusinessModeManager = _manager_mod.BusinessModeManager
@@ -106,6 +110,7 @@ def _plugin_config(ctx: Any) -> dict:
               auto_mode_max_replies: 100
               auto_mode_context_turns: 6
               auto_reply_guard: true
+              purge_history_on_block: true
     """
     try:
         import yaml
@@ -240,6 +245,9 @@ def register(ctx: Any) -> None:
         0, min(20, int(cfg.get("auto_mode_context_turns", 6)))
     )
     auto_reply_guard = _as_bool(cfg.get("auto_reply_guard"), True)
+    purge_history_on_block = _as_bool(
+        cfg.get("purge_history_on_block"), True
+    )
 
     # Deferred singletons — constructed on first connect so import stays light.
     _state: dict = {"db": None, "manager": None}
@@ -446,6 +454,8 @@ def register(ctx: Any) -> None:
             auto_mode_context_turns=auto_mode_context_turns,
             auto_reply_guard=auto_reply_guard,
             auto_draft_generator=_auto_localized_draft,
+            history_purger=purge_customer_chat,
+            purge_history_on_block=purge_history_on_block,
         )
         return _state["manager"]
 

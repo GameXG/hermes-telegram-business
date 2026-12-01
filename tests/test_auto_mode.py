@@ -115,6 +115,7 @@ def _make_manager(
         auto_mode_context_turns=6,
         auto_reply_guard=True,
         auto_draft_generator=auto_draft,
+        history_purger=lambda chat_id: {"ok": True},
     )
     managers.append(manager)
     return manager, sender

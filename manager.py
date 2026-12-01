@@ -52,9 +52,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 import time
 from dataclasses import replace
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+try:  # package import
+    from .purge import purge_customer_chat
+except ImportError:  # pragma: no cover - bare-module load used by the plugin loader
+    try:
+        from purge import purge_customer_chat  # type: ignore
+    except ImportError:  # purge support absent: feature degrades to a no-op
+        purge_customer_chat = None  # type: ignore
 
 try:
     from .screening import (
@@ -214,6 +223,8 @@ class BusinessModeManager:
         auto_mode_context_turns: int = 6,
         auto_reply_guard: bool = True,
         auto_draft_generator: Optional[AutoDraftGenerator] = None,
+        history_purger: Optional[Callable[[int], Dict[str, Any]]] = None,
+        purge_history_on_block: bool = True,
     ) -> None:
         self._db = session_db
         self._send = send_message
@@ -239,6 +250,8 @@ class BusinessModeManager:
         self._auto_mode_context_turns = max(0, min(20, int(auto_mode_context_turns)))
         self._auto_reply_guard = bool(auto_reply_guard)
         self._auto_draft_generator = auto_draft_generator
+        self._history_purger = history_purger
+        self._purge_history_on_block = bool(purge_history_on_block)
 
         # Keep unresolved records for active workflows, while bounding the
         # lifetime of completed message-bearing records in the local DB.
@@ -1544,6 +1557,77 @@ class BusinessModeManager:
             raise ValueError("localized draft is missing customer_text")
         return owner_text, customer_text
 
+    def _launch_history_purge(
+        self,
+        chat_id: Any,
+        owner_chat_id: Any = None,
+        *,
+        language: Optional[str] = None,
+    ) -> None:
+        """Permanent local block: clear the conversation on both sides.
+
+        Runs off the event loop (subprocess + MTProto) so the owner's button
+        callback returns immediately. Any failure is logged and reported to the
+        owner; a purge failure never undoes the block.
+        """
+        if not self._purge_history_on_block:
+            return
+        purger = self._history_purger or purge_customer_chat
+        if purger is None:
+            logger.warning("telegram-business: history purge unavailable")
+            return
+        try:
+            cid = int(chat_id)
+        except (TypeError, ValueError):
+            return
+
+        async def _run() -> None:
+            try:
+                result = await asyncio.to_thread(purger, cid)
+            except Exception as exc:  # noqa: BLE001
+                result = {"ok": False, "error": type(exc).__name__}
+            logger.info(
+                "telegram-business: history purge chat=%s ok=%s error=%s",
+                cid,
+                result.get("ok") if isinstance(result, dict) else None,
+                result.get("error") if isinstance(result, dict) else None,
+            )
+            if owner_chat_id:
+                ok = isinstance(result, dict) and result.get("ok")
+                if ok:
+                    text = _localized(
+                        language,
+                        "🧹 Cleared the conversation on both sides.",
+                        "🧹 已清空与该聊天的对话（双方）。",
+                    )
+                else:
+                    error = (
+                        (result or {}).get("error")
+                        if isinstance(result, dict) else result
+                    )
+                    text = _localized(
+                        language,
+                        f"⚠️ Block applied, but clearing the conversation failed: {error}",
+                        f"⚠️ 封禁已生效，但清空对话失败：{error}",
+                    )
+                try:
+                    target = int(owner_chat_id)
+                except (TypeError, ValueError):
+                    target = owner_chat_id
+                try:
+                    await self._send(chat_id=target, text=text)
+                except Exception:
+                    logger.debug(
+                        "telegram-business: purge notice failed", exc_info=True
+                    )
+
+        try:
+            asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:
+            threading.Thread(
+                target=lambda: asyncio.run(_run()), daemon=True
+            ).start()
+
     # ------------------------------------------------------------------
     # Inline-button callback dispatch (bd:choice:draft_id)
     # ------------------------------------------------------------------
@@ -1629,6 +1713,13 @@ class BusinessModeManager:
                 connection_id, customer_chat_id, reason="owner_callback"
             )
             message = _localized(language, "⛔ Permanent local block applied.", "⛔ 已实施永久本地封禁。")
+            # Permanent block only (never the temporary one): clear the whole
+            # conversation on both sides via the owner's MTProto session.
+            self._launch_history_purge(
+                customer_chat_id,
+                conn.get("owner_chat_id"),
+                language=language,
+            )
         elif action == RISK_ALLOW:
             self._db.set_telegram_business_chat_control(
                 connection_id,
@@ -2466,6 +2557,12 @@ class BusinessModeManager:
                         conn_id, chat_arg, reason="owner_command"
                     )
                     changed += 1
+            if sub == "block" and changed:
+                # CLI permanent block: same purge as the inline button.
+                owner_chat_id = active[0].get("owner_chat_id") if active else None
+                self._launch_history_purge(
+                    chat_arg, owner_chat_id, language=language
+                )
             if sub == "unblock":
                 return _localized(
                     language,

@@ -371,6 +371,7 @@ def _make_manager(db, *, draft_text="Draft reply!", draft_fails=False,
         draft_generator=_draft,
         localized_draft_generator=localized_draft,
         debounce_seconds=debounce,
+        history_purger=lambda chat_id: {"ok": True},
     )
     return mgr, sender
 

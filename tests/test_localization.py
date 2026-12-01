@@ -35,6 +35,7 @@ def cases(tmp_path):
         manager = BusinessModeManager(
             session_db=database, send_message=send, draft_generator=draft,
             debounce_seconds=0,
+            history_purger=lambda chat_id: {"ok": True},
         )
         return SimpleNamespace(db=database, manager=manager, calls=calls, language=language)
 

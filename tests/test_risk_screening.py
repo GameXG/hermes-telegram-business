@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -201,6 +202,57 @@ async def test_risk_callback_is_owner_scoped(db):
     )
     assert "Only the connected account owner" in answers[-1]["text"]
     assert db.get_telegram_business_chat_control("conn-risk", "200") is None
+
+
+@pytest.mark.asyncio
+async def test_permanent_block_purges_history_but_temp_block_does_not(db):
+    """Permanent block clears the conversation; temp block never does."""
+    db.upsert_telegram_business_connection(
+        connection_id="conn-risk", owner_user_id="42", owner_chat_id="100",
+        can_reply=True, is_enabled=True,
+    )
+    purged = []
+
+    def purger(chat_id):
+        purged.append(chat_id)
+        return {"ok": True, "deleted": True}
+
+    sender = _Sender()
+    manager = BusinessModeManager(
+        session_db=db, send_message=sender,
+        draft_generator=lambda *_: None, debounce_seconds=0,
+        history_purger=purger,
+    )
+    answers = []
+
+    async def answer(**kwargs):
+        answers.append(kwargs)
+
+    async def edit(**kwargs):
+        return None
+
+    async def run(action):
+        event_id = db.create_telegram_business_risk_event(
+            connection_id="conn-risk", customer_chat_id="200",
+            customer_msg_id="1", category="scam", severity="high",
+            risk_score=0.9, confidence=0.9, rule_hits=["secret_request"],
+            result_json={}, message_excerpt="otp", content_hash="hash",
+            decision="temp_block",
+        )
+        await manager.handle_callback(
+            data=f"br:{action}:{event_id}", caller_user_id="42",
+            answer=answer, edit_message_text=edit,
+        )
+        await asyncio.sleep(0.2)
+
+    await run("temp")
+    assert purged == [], "temporary block must not delete history"
+    await run("block")
+    assert purged == [200], "permanent block must purge the customer chat"
+    assert any(
+        "Cleared the conversation" in (call.get("text") or "")
+        for call in sender.calls
+    )
 
 
 @pytest.mark.asyncio

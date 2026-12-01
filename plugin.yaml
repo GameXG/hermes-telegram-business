@@ -7,6 +7,7 @@ description: >
   inline buttons. The owner can start a time-limited auto-reply window for
   one chat; it still screens every message and stops on risk, failure, or
   expiry. Owners can pause/resume drafting per chat, hold, locally block,
-  unblock, and allowlist customer chats.
+  unblock, and allowlist customer chats. A permanent local block can
+  optionally purge the conversation via the owner's MTProto helper session.
 author: "Nous Research"
 homepage: https://github.com/NousResearch/hermes-telegram-business
