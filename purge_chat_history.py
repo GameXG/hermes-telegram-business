@@ -46,11 +46,13 @@ async def main() -> int:
 
     cfg = json.loads(CONFIG.read_text())
     client = TelegramClient(str(SESSION), cfg["api_id"], cfg["api_hash"])
-    await client.connect()
-    if not await client.is_user_authorized():
-        print(json.dumps({"ok": False, "error": "session_not_authorized"}))
-        return 2
     try:
+        # connect/auth are inside the guard: a locked session DB or a network
+        # wobble must still emit one JSON line instead of a bare traceback.
+        await client.connect()
+        if not await client.is_user_authorized():
+            print(json.dumps({"ok": False, "error": "session_not_authorized"}))
+            return 2
         peer = await resolve(client, args.chat_id)
         if peer is None:
             print(json.dumps({"ok": False, "error": "peer_not_found", "chat_id": args.chat_id}))

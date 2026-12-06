@@ -44,4 +44,12 @@ def purge_customer_chat(chat_id: int, *, timeout: float = 120.0, dry_run: bool =
             return json.loads(lines[-1])
         except json.JSONDecodeError:
             pass
-    return {"ok": False, "error": "unparsable_output", "returncode": proc.returncode}
+    # Keep the real reason visible: the child's traceback used to be discarded,
+    # leaving only "unparsable_output" with no way to diagnose.
+    tail = ""
+    for line in reversed((proc.stderr or "").splitlines()):
+        if line.strip():
+            tail = line.strip()[:300]
+            break
+    return {"ok": False, "error": "unparsable_output", "returncode": proc.returncode,
+            "stderr_tail": tail, "stdout_tail": (lines[-1][:300] if lines else "")}
